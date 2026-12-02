@@ -1,11 +1,7 @@
 use core::task::Poll;
 
 use bt_hci::{
-    ControllerToHostPacket,
-    FromHciBytes,
-    FromHciBytesError,
-    HostToControllerPacket,
-    WriteHci,
+    ControllerToHostPacket, FromHciBytes, FromHciBytesError, HostToControllerPacket, WriteHci,
     transport::{Transport, WithIndicator},
 };
 use docsplay::Display;
@@ -13,8 +9,7 @@ use esp_hal::asynch::AtomicWaker;
 use esp_phy::PhyInitGuard;
 
 use crate::{
-    InitializationError,
-    RadioRefGuard,
+    InitializationError, RadioRefGuard,
     ble::{Config, InvalidConfigError, have_hci_read_data, read_hci, read_next, send_hci},
 };
 
@@ -27,6 +22,8 @@ pub enum BleInitError {
 
     /// Failure during the acquisition or initialization of the global radio hardware: {0}.
     RadioInit(InitializationError),
+    /// Cannot reserve the fixed internal HCI ingress arena before radio startup.
+    IngressMemory,
 }
 
 impl core::error::Error for BleInitError {}
@@ -61,6 +58,7 @@ impl<'d> BleConnector<'d> {
         let _guard = RadioRefGuard::new().map_err(BleInitError::RadioInit)?;
 
         config.validate()?;
+        crate::ble::reset_ingress()?;
 
         Ok(Self {
             _phy_init_guard: crate::ble::ble_init(&config),
@@ -72,15 +70,16 @@ impl<'d> BleConnector<'d> {
     /// Read the next HCI packet from the BLE controller.
     #[instability::unstable]
     pub fn next(&mut self, buf: &mut [u8]) -> Result<usize, BleConnectorError> {
-        Ok(read_next(buf))
+        read_next(buf)
     }
 
     /// Read from HCI.
     #[instability::unstable]
     pub fn read(&mut self, mut buf: &mut [u8]) -> Result<usize, BleConnectorError> {
+        crate::ble::ingress_check()?;
         let mut total = 0;
         while !buf.is_empty() {
-            let len = read_hci(buf);
+            let len = read_hci(buf)?;
             if len == 0 {
                 break;
             }
@@ -94,6 +93,7 @@ impl<'d> BleConnector<'d> {
     /// Read from HCI.
     #[instability::unstable]
     pub async fn read_async(&mut self, buf: &mut [u8]) -> Result<usize, BleConnectorError> {
+        crate::ble::ingress_check()?;
         if buf.is_empty() {
             return Ok(0);
         }
@@ -108,6 +108,7 @@ impl<'d> BleConnector<'d> {
     /// Write to HCI.
     #[instability::unstable]
     pub fn write(&mut self, buf: &[u8]) -> Result<usize, BleConnectorError> {
+        crate::ble::ingress_check()?;
         for b in buf {
             send_hci(&[*b]);
         }
@@ -122,6 +123,8 @@ impl<'d> BleConnector<'d> {
 pub enum BleConnectorError {
     /// Unknown BLE error occured.
     Unknown,
+    /// HCI ingress cannot preserve packet integrity; connector must be stopped.
+    RxIngress,
 }
 
 impl embedded_io_06::Error for BleConnectorError {
@@ -194,6 +197,7 @@ impl embedded_io_async_06::Read for BleConnector<'_> {
 
 impl embedded_io_async_06::Write for BleConnector<'_> {
     async fn write(&mut self, buf: &[u8]) -> Result<usize, BleConnectorError> {
+        crate::ble::ingress_check()?;
         send_hci(buf);
         Ok(buf.len())
     }
@@ -212,6 +216,7 @@ impl embedded_io_async_07::Read for BleConnector<'_> {
 
 impl embedded_io_async_07::Write for BleConnector<'_> {
     async fn write(&mut self, buf: &[u8]) -> Result<usize, BleConnectorError> {
+        crate::ble::ingress_check()?;
         send_hci(buf);
         Ok(buf.len())
     }
@@ -271,7 +276,7 @@ impl Transport for BleConnector<'_> {
             let rx =
                 unsafe { &mut *core::ptr::slice_from_raw_parts_mut(rx.as_mut_ptr(), rx.len()) };
 
-            let len = crate::ble::read_next(rx);
+            let len = crate::ble::read_next(rx)?;
             if let Some(packet) = parse_hci(&rx[..len])? {
                 return Ok(packet);
             }
@@ -280,6 +285,7 @@ impl Transport for BleConnector<'_> {
 
     /// Write a complete HCI packet from the tx buffer
     async fn write<T: HostToControllerPacket>(&self, val: &T) -> Result<(), Self::Error> {
+        crate::ble::ingress_check()?;
         let mut buf: [u8; 259] = [0; 259];
         let w = WithIndicator::new(val);
         let len = w.size();

@@ -8,8 +8,12 @@ pub(crate) mod btdm;
 #[cfg(bt_controller = "npl")]
 pub(crate) mod npl;
 
-use alloc::{boxed::Box, collections::vec_deque::VecDeque, vec::Vec};
+use alloc::boxed::Box;
+#[cfg(esp32)]
+mod ingress_queue;
 use core::mem::MaybeUninit;
+#[cfg(esp32)]
+pub use ingress_queue::{Fault as RxIngressFault, Stats as RxIngressStats};
 
 pub(crate) use ble::{ble_deinit, ble_init, send_hci};
 use docsplay::Display;
@@ -58,15 +62,138 @@ pub fn mac() -> [u8; 6] {
     mac
 }
 
+#[cfg(not(esp32))]
+use alloc::{collections::vec_deque::VecDeque, vec::Vec};
+#[cfg(not(esp32))]
 struct BleState {
     pub rx_queue: VecDeque<ReceivedPacket>,
     pub hci_read_data: Vec<u8>,
 }
 
+#[cfg(not(esp32))]
 static BT_STATE: NonReentrantMutex<BleState> = NonReentrantMutex::new(BleState {
     rx_queue: VecDeque::new(),
     hci_read_data: Vec::new(),
 });
+
+#[cfg(esp32)]
+type IngressQueue = ingress_queue::Queue<2048, 16>;
+#[cfg(esp32)]
+struct BleState {
+    queue: *mut IngressQueue,
+}
+// SAFETY: arena lives forever; publication and all access are serialized by
+// BT_STATE. Initialization occurs before callback registration, never concurrently.
+#[cfg(esp32)]
+unsafe impl Send for BleState {}
+#[cfg(esp32)]
+static BT_STATE: NonReentrantMutex<BleState> = NonReentrantMutex::new(BleState {
+    queue: core::ptr::null_mut(),
+});
+#[cfg(esp32)]
+fn with_ingress<R>(f: impl FnOnce(&mut IngressQueue) -> R) -> Option<R> {
+    BT_STATE.with(|state| {
+        if state.queue.is_null() {
+            None
+        } else {
+            // SAFETY: initialized before publication; never freed; mutex owns access.
+            Some(f(unsafe { &mut *state.queue }))
+        }
+    })
+}
+/// Aggregate ESP32 host ingress measurements, not RF loss.
+#[cfg(esp32)]
+#[derive(Clone, Copy, Debug)]
+pub struct RxIngressStatus {
+    /// Queue payload reservation; allocator header/rounding are additional.
+    pub reserved_bytes: usize,
+    pub fault: Option<RxIngressFault>,
+    pub bytes: usize,
+    pub packets: usize,
+    pub counters: RxIngressStats,
+}
+#[cfg(esp32)]
+pub fn ingress_status() -> RxIngressStatus {
+    with_ingress(|state| {
+        let (bytes, packets) = state.occupancy();
+        RxIngressStatus {
+            reserved_bytes: core::mem::size_of::<IngressQueue>(),
+            fault: state.fault(),
+            bytes,
+            packets,
+            counters: state.stats(),
+        }
+    })
+    .unwrap_or(RxIngressStatus {
+        reserved_bytes: 0,
+        fault: None,
+        bytes: 0,
+        packets: 0,
+        counters: RxIngressStats::default(),
+    })
+}
+pub(crate) fn reset_ingress() -> Result<(), controller::BleInitError> {
+    #[cfg(esp32)]
+    {
+        // Unique BT peripheral ownership and prior controller teardown exclude
+        // callbacks here. Storage is never freed, including on later init failure.
+        const {
+            assert!(core::mem::align_of::<IngressQueue>() <= 4);
+        }
+        // Status readers also use this mutex. Reset retained storage while
+        // holding it, even though controller callbacks are already excluded.
+        let reused = BT_STATE.with(|state| {
+            if state.queue.is_null() {
+                false
+            } else {
+                unsafe {
+                    (&mut *state.queue).reset();
+                }
+                true
+            }
+        });
+        if !reused {
+            let pointer = unsafe {
+                ingress_queue::prepare_arena(
+                    core::ptr::null_mut(),
+                    |size| crate::compat::malloc::malloc_internal(size),
+                    1024,
+                    4,
+                )
+            }
+            .ok_or(controller::BleInitError::IngressMemory)?;
+            BT_STATE.with(|state| state.queue = pointer);
+        }
+    }
+    Ok(())
+}
+pub(crate) fn ingress_check() -> Result<(), controller::BleConnectorError> {
+    #[cfg(esp32)]
+    if with_ingress(|state| state.fault()).flatten().is_some() {
+        return Err(controller::BleConnectorError::RxIngress);
+    }
+    Ok(())
+}
+#[cfg(esp32)]
+pub(crate) fn receive_hci(data: &[u8]) {
+    let wake = with_ingress(|state| {
+        let failed = state.fault().is_some();
+        match state.push(data) {
+            ingress_queue::Admission::Queued => true,
+            ingress_queue::Admission::Fault(_) => !failed,
+            ingress_queue::Admission::AdvertisingRejected => false,
+        }
+    })
+    .unwrap_or(false);
+    if wake {
+        controller::hci_read_data_available();
+    }
+}
+#[cfg(esp32)]
+pub(crate) fn ingress_fault(fault: RxIngressFault) {
+    with_ingress(|state| state.latch_fault(fault));
+    controller::hci_read_data_available();
+}
 
 static mut HCI_OUT_COLLECTOR: MaybeUninit<HciOutCollector> = MaybeUninit::uninit();
 
@@ -153,33 +280,60 @@ impl defmt::Format for ReceivedPacket {
 /// Checks if there is any HCI data available to read.
 #[instability::unstable]
 pub fn have_hci_read_data() -> bool {
-    BT_STATE.with(|state| !state.rx_queue.is_empty() || !state.hci_read_data.is_empty())
-}
-
-pub(crate) fn read_next(data: &mut [u8]) -> usize {
-    if let Some(packet) = BT_STATE.with(|state| state.rx_queue.pop_front()) {
-        data[..packet.data.len()].copy_from_slice(&packet.data[..packet.data.len()]);
-        packet.data.len()
-    } else {
-        0
+    #[cfg(esp32)]
+    {
+        with_ingress(|state| state.ready()).unwrap_or(false)
+    }
+    #[cfg(not(esp32))]
+    {
+        BT_STATE.with(|state| !state.rx_queue.is_empty() || !state.hci_read_data.is_empty())
     }
 }
-
-/// Reads the next HCI packet from the BLE controller.
-#[instability::unstable]
-pub fn read_hci(data: &mut [u8]) -> usize {
-    BT_STATE.with(|state| {
-        if state.hci_read_data.is_empty()
-            && let Some(packet) = state.rx_queue.pop_front()
-        {
-            state.hci_read_data.extend_from_slice(&packet.data);
+pub(crate) fn read_next(data: &mut [u8]) -> Result<usize, controller::BleConnectorError> {
+    #[cfg(esp32)]
+    {
+        with_ingress(|state| {
+            state
+                .read_packet(data)
+                .map_err(|_| controller::BleConnectorError::RxIngress)
+        })
+        .unwrap_or(Err(controller::BleConnectorError::RxIngress))
+    }
+    #[cfg(not(esp32))]
+    {
+        if let Some(packet) = BT_STATE.with(|state| state.rx_queue.pop_front()) {
+            data[..packet.data.len()].copy_from_slice(&packet.data);
+            Ok(packet.data.len())
+        } else {
+            Ok(0)
         }
-
-        let l = usize::min(state.hci_read_data.len(), data.len());
-        data[..l].copy_from_slice(&state.hci_read_data[..l]);
-        state.hci_read_data.drain(..l);
-        l
-    })
+    }
+}
+/// Read HCI stream bytes or report a terminal ESP32 ingress fault.
+pub fn read_hci(data: &mut [u8]) -> Result<usize, controller::BleConnectorError> {
+    #[cfg(esp32)]
+    {
+        with_ingress(|state| {
+            state
+                .read(data)
+                .map_err(|_| controller::BleConnectorError::RxIngress)
+        })
+        .unwrap_or(Err(controller::BleConnectorError::RxIngress))
+    }
+    #[cfg(not(esp32))]
+    {
+        Ok(BT_STATE.with(|state| {
+            if state.hci_read_data.is_empty()
+                && let Some(packet) = state.rx_queue.pop_front()
+            {
+                state.hci_read_data.extend_from_slice(&packet.data);
+            }
+            let len = usize::min(state.hci_read_data.len(), data.len());
+            data[..len].copy_from_slice(&state.hci_read_data[..len]);
+            state.hci_read_data.drain(..len);
+            len
+        }))
+    }
 }
 
 fn dump_packet_info(_buffer: &[u8]) {

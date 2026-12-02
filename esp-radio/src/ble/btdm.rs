@@ -1,3 +1,4 @@
+#[cfg(not(esp32))]
 use alloc::boxed::Box;
 use core::ptr::{NonNull, addr_of, addr_of_mut};
 
@@ -5,11 +6,12 @@ use esp_phy::{PhyController, PhyInitGuard};
 use esp_sync::RawMutex;
 use portable_atomic::{AtomicBool, Ordering};
 
-use super::{Config, ReceivedPacket};
+use super::Config;
+#[cfg(not(esp32))]
+use super::ReceivedPacket;
 use crate::{
     ble::{
-        HCI_OUT_COLLECTOR,
-        HciOutCollector,
+        HCI_OUT_COLLECTOR, HciOutCollector,
         btdm::ble_os_adapter_chip_specific::{G_OSI_FUNCS, osi_funcs_s},
     },
     compat::common::str_from_c,
@@ -64,25 +66,38 @@ static VHCI_HOST_CALLBACK: VhciHostCallbacks = VhciHostCallbacks {
 };
 
 extern "C" fn notify_host_send_available() {
+    #[cfg(not(esp32))]
     trace!("notify_host_send_available");
 
     PACKET_SENT.store(true, Ordering::Relaxed);
 }
 
 extern "C" fn notify_host_recv(data: *mut u8, len: u16) -> i32 {
+    #[cfg(not(esp32))]
     trace!("notify_host_recv {:?} {}", data, len);
 
-    let data = unsafe { core::slice::from_raw_parts(data, len as usize) };
+    #[cfg(esp32)]
+    {
+        if data.is_null() {
+            super::ingress_fault(super::RxIngressFault::Malformed);
+        } else {
+            super::receive_hci(unsafe { core::slice::from_raw_parts(data, len as usize) });
+        }
+    }
+    #[cfg(not(esp32))]
+    {
+        let data = unsafe { core::slice::from_raw_parts(data, len as usize) };
 
-    let packet = ReceivedPacket {
-        data: Box::from(data),
-    };
+        let packet = ReceivedPacket {
+            data: Box::from(data),
+        };
 
-    super::BT_STATE.with(|state| state.rx_queue.push_back(packet));
+        super::BT_STATE.with(|state| state.rx_queue.push_back(packet));
 
-    super::dump_packet_info(data);
+        super::dump_packet_info(data);
 
-    crate::ble::controller::hci_read_data_available();
+        crate::ble::controller::hci_read_data_available();
+    }
 
     0
 }
